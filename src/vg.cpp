@@ -350,6 +350,8 @@ struct Context
 	uint16_t m_CanvasWidth;
 	uint16_t m_CanvasHeight;
 	float m_DevicePixelRatio;
+	float m_TextDeviceMtx[6];     // setTextDeviceTransform()
+	bool m_TextDeviceMtxValid;
 	float m_TesselationTolerance;
 	float m_FringeWidth;
 
@@ -481,6 +483,7 @@ static ImageHandle allocImage(Context* ctx);
 static void resetImage(Image* img);
 
 static void renderTextQuads(Context* ctx, uint32_t numQuads, Color color);
+static float textScale(Context* ctx, const State* state, float* deviceMtx = nullptr);
 static bool allocTextAtlas(Context* ctx);
 static void flushTextAtlas(Context* ctx);
 
@@ -1710,6 +1713,14 @@ void submitCommandList(Context* ctx, CommandListHandle handle)
 #endif
 }
 
+void setTextDeviceTransform(Context* ctx, const float* mtx)
+{
+	ctx->m_TextDeviceMtxValid = mtx != nullptr;
+	if (mtx) {
+		bx::memCopy(ctx->m_TextDeviceMtx, mtx, sizeof(float) * 6);
+	}
+}
+
 void setGlobalAlpha(Context* ctx, float alpha)
 {
 #if VG_CONFIG_COMMAND_LIST_BEGIN_END_API
@@ -1781,7 +1792,7 @@ float measureText(Context* ctx, const TextConfig& cfg, float x, float y, const c
 {
 	// nvgTextBounds()
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	FONScontext* fons = ctx->m_FontStashContext;
@@ -1805,7 +1816,7 @@ float measureText(Context* ctx, const TextConfig& cfg, float x, float y, const c
 void measureTextBox(Context* ctx, const TextConfig& cfg, float x, float y, float breakWidth, const char* text, const char* end, float* bounds, uint32_t flags)
 {
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	const uint32_t alignment = cfg.m_Alignment;
@@ -1876,7 +1887,7 @@ void measureTextBox(Context* ctx, const TextConfig& cfg, float x, float y, float
 float getTextLineHeight(Context* ctx, const TextConfig& cfg)
 {
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	FONScontext* fons = ctx->m_FontStashContext;
@@ -1899,7 +1910,7 @@ int textBreakLines(Context* ctx, const TextConfig& cfg, const char* str, const c
 #define CP_CHAR 2
 
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	if (maxRows == 0) {
@@ -2125,7 +2136,7 @@ int textBreakLines(Context* ctx, const TextConfig& cfg, const char* str, const c
 int textGlyphPositions(Context* ctx, const TextConfig& cfg, float x, float y, const char* str, const char* end, GlyphPosition* positions, int maxPositions)
 {
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	if (!end) {
@@ -4179,7 +4190,7 @@ static void ctxText(Context* ctx, const TextConfig& cfg, float x, float y, const
 	VG_CHECK(isValid(cfg.m_FontHandle), "Invalid font handle");
 
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float scaledFontSize = cfg.m_FontSize * scale;
 	if (scaledFontSize < VG_CONFIG_MIN_FONT_SIZE) {
 		return;
@@ -4225,10 +4236,56 @@ static void ctxText(Context* ctx, const TextConfig& cfg, float x, float y, const
 	float dx = 0.0f, dy = 0.0f;
 	fonsAlignString(fons, vgs, cfg.m_Alignment, &dx, &dy);
 
+	float ox = x + dx / scale;
+	float oy = y + dy / scale;
+	float dev[6];
+	if (ctx->m_TextDeviceMtxValid) {
+		// The glyph quads are whole raster pixels from the origin (FONS_SNAP_TO_GRID) and a
+		// raster pixel is a device pixel (textScale): with the origin on a whole device pixel,
+		// every texel lands on a pixel. Only where the device transform keeps the axes --
+		// a turn by a multiple of 90 degrees, one scale for both -- can the grids meet; an
+		// angled text is drawn at its device size, unsnapped.
+		textScale(ctx, state, dev);
+		const float eps = 1e-4f * scale;
+		const bool straight = bx::abs(dev[1]) < eps && bx::abs(dev[2]) < eps
+			&& bx::abs(bx::abs(dev[0]) - bx::abs(dev[3])) < eps;
+		const bool turned = bx::abs(dev[0]) < eps && bx::abs(dev[3]) < eps
+			&& bx::abs(bx::abs(dev[1]) - bx::abs(dev[2])) < eps;
+		const float det = dev[0] * dev[3] - dev[1] * dev[2];
+		if ((straight || turned) && bx::abs(det) > 1e-12f) {
+			float d[2];
+			vgutil::transformPos2D(ox, oy, dev, d);
+			const float ddx = bx::floor(d[0] + 0.5f) - d[0];
+			const float ddy = bx::floor(d[1] + 0.5f) - d[1];
+			ox += (dev[3] * ddx - dev[2] * ddy) / det;
+			oy += (-dev[1] * ddx + dev[0] * ddy) / det;
+		}
+	}
+
 	ctxPushState(ctx);
-	ctxTransformTranslate(ctx, x + dx / scale, y + dy / scale);
+	ctxTransformTranslate(ctx, ox, oy);
 	renderTextQuads(ctx, numBakedChars, cfg.m_Color);
 	ctxPopState(ctx);
+}
+
+// The scale glyphs are rasterised at: device pixels per text unit. With a device transform
+// (setTextDeviceTransform), exactly the scale they are drawn at -- the state's transform
+// followed by the device's -- and deviceMtx, if given, receives that whole transform;
+// without one, the state's scale quantised to a tenth, times the device pixel ratio.
+static float textScale(Context* ctx, const State* state, float* deviceMtx)
+{
+	if (!ctx->m_TextDeviceMtxValid) {
+		return state->m_FontScale * ctx->m_DevicePixelRatio;
+	}
+	float m[6];
+	vgutil::multiplyMatrix3(ctx->m_TextDeviceMtx, state->m_TransformMtx, m);
+	if (deviceMtx) {
+		bx::memCopy(deviceMtx, m, sizeof(m));
+	}
+	const float sx = bx::sqrt(m[0] * m[0] + m[1] * m[1]);
+	const float sy = bx::sqrt(m[2] * m[2] + m[3] * m[3]);
+	const float s = (sx + sy) * 0.5f;
+	return s > 1e-6f ? s : 1e-6f;
 }
 
 static void ctxTextBox(Context* ctx, const TextConfig& cfg, float x, float y, float breakWidth, const char* str, const char* end, uint32_t textboxFlags)
@@ -4236,7 +4293,7 @@ static void ctxTextBox(Context* ctx, const TextConfig& cfg, float x, float y, fl
 	VG_CHECK(isValid(cfg.m_FontHandle), "Invalid font handle");
 
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float scaledFontSize = cfg.m_FontSize * scale;
 	if (scaledFontSize < VG_CONFIG_MIN_FONT_SIZE) {
 		return;
@@ -5541,7 +5598,7 @@ static bool allocTextAtlas(Context* ctx)
 static void renderTextQuads(Context* ctx, uint32_t numQuads, Color color)
 {
 	const State* state = getState(ctx);
-	const float scale = state->m_FontScale * ctx->m_DevicePixelRatio;
+	const float scale = textScale(ctx, state);
 	const float invscale = 1.0f / scale;
 
 	const uint32_t c = colorSetAlpha(color, (uint8_t)(state->m_GlobalAlpha * colorGetAlpha(color)));

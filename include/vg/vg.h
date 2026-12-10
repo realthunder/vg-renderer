@@ -447,6 +447,14 @@ GradientHandle createRadialGradient(Context* ctx, float cx, float cy, float inr,
 ImagePatternHandle createImagePattern(Context* ctx, float cx, float cy, float w, float h, float angle, ImageHandle image);
 
 void setGlobalAlpha(Context* ctx, float alpha);
+// Text drawn from here on is rasterised at the size it is drawn on the device and, where
+// the transform to the device is axis-aligned (a multiple of 90 degrees, the same scale
+// along both axes), placed with its origin on a whole device pixel: each glyph's texels
+// then meet the device's pixels, and the atlas's filtering has nothing to spread.
+// mtx: the 2x3 transform from vg's coordinates (after its own transform) to device
+// pixels -- whatever is applied after vg, such as the bgfx view matrix. nullptr returns
+// to the default: the state's scale, quantised, times the device pixel ratio.
+void setTextDeviceTransform(Context* ctx, const float* mtx);
 void pushState(Context* ctx);
 void popState(Context* ctx);
 void resetScissor(Context* ctx);
